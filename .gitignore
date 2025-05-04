@@ -1,1 +1,8 @@
-/cosmo/
+# ignore everything
+*
+# except for theses
+!/.gitignore
+!/main.c
+!/Makefile
+!/README.md
+!/LICENSE

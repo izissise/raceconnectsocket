@@ -25,15 +25,32 @@ help: ## Autoprint this help screen
 	@printf '%s%b%s%b%s\n' '--------------------------------------- ' '\033[31m' 'OPTIONS' '\033[39m' ' -----------------------------------------------------'
 	@awk '/^##.*$$/,/\?=/ { if ($$0 ~ /\?=/) { printf "%s %s\n", $$0, comm } }; { comm=$$0 }' $(MAKEFILE_LIST) | sort -u | awk -v key_ml=23 -v value_ml=32 'BEGIN {FS = "(?| )=| ## "}; { val=$$2; val_len=length(val); if (val_len > value_ml) { mid = int(value_ml / 2); val=sprintf("%s...%s", substr(val, 0, mid), substr(val, val_len - mid + 4, val_len)); } printf "\033[36m%-" key_ml "s\033[39m=\033[35m%-" value_ml "s\033[39m %s\n", $$1, val, $$3}' | awk '{print NR%2 ? $$0 : "\033[48;5;236m" $$0 "\033[49m"  }'
 
+pretty.h:
+	@set -eux \
+		&& curl -sSfL "https://github.com/aartaka/pretty.c/raw/refs/heads/master/pretty.h" -o $@
+
+download-prettyh: pretty.h ## Download pretty.h
 
 cosmo/bin/make:
-	@mkdir -p cosmo \
-		&& curl -L "https://github.com/jart/cosmopolitan/releases/download/$(COSMO_VERSION)/cosmocc-$(COSMO_VERSION).zip" -o cosmo/cosmocc.zip \
+	@set -eux \
+		&& mkdir -p cosmo \
+		&& curl -sSfL "https://github.com/jart/cosmopolitan/releases/download/$(COSMO_VERSION)/cosmocc-$(COSMO_VERSION).zip" -o cosmo/cosmocc.zip \
 		&& unzip cosmo/cosmocc.zip -d cosmo \
 		&& rm cosmo/cosmocc.zip
 
 download-cosmo: cosmo/bin/make ## Download cosmopolitan libc
 
-deps: download-cosmo ## Build/Download dependencies
+compile_commands.json:
+	@printf '%s\n' '[]' > $@
+
+\.clangd:
+	@printf 'CompileFlags:\n\tAdd:\n\t\t- "-isystem%s"\n\t\t- "-include %s"\n' 'cosmo/include' 'libc/c.inc' > $@
+
+# https://github.com/clangd/clangd/issues/1038#issuecomment-2614169354
+dev: compile_commands.json \.clangd ## Setup dev environment
+
+deps: download-cosmo download-prettyh ## Build/Download dependencies
 
 build: deps ## Build
+	@set -eux \
+		&& cosmo/bin/cosmocc -o main main.c
