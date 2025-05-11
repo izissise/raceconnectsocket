@@ -7,6 +7,7 @@ SHELL := bash
 .ONESHELL: # run shell commands as one single shell session
 .DELETE_ON_ERROR: # target file deleted on error, guards against broken files
 .SUFFIXES: # delete the default suffixes, same as `--no-builtin-rules`
+LOCAL_MAKEFILE := $(lastword $(MAKEFILE_LIST))
 LOCAL_MAKEFLAGS = --warn-undefined-variables --no-print-directory --no-builtin-rules
 MAKEFLAGS += $(LOCAL_MAKEFLAGS)
 # no arguments to sub-make
@@ -31,26 +32,26 @@ pretty.h:
 
 download-prettyh: pretty.h ## Download pretty.h
 
-cosmo/bin/make:
+cosmocc/bin/make:
 	@set -eux \
-		&& mkdir -p cosmo \
-		&& curl -sSfL "https://github.com/jart/cosmopolitan/releases/download/$(COSMO_VERSION)/cosmocc-$(COSMO_VERSION).zip" -o cosmo/cosmocc.zip \
-		&& unzip cosmo/cosmocc.zip -d cosmo \
-		&& rm cosmo/cosmocc.zip
+		&& mkdir -p cosmocc \
+		&& curl -sSfL "https://github.com/jart/cosmopolitan/releases/download/$(COSMO_VERSION)/cosmocc-$(COSMO_VERSION).zip" -o cosmocc/cosmocc.zip \
+		&& unzip cosmocc/cosmocc.zip -d cosmocc \
+		&& rm cosmocc/cosmocc.zip
 
-download-cosmo: cosmo/bin/make ## Download cosmopolitan libc
+download-cosmocc: cosmocc/bin/make ## Download cosmopolitan libc
 
-compile_commands.json:
+compile_commands.json: $(LOCAL_MAKEFILE)
 	@printf '%s\n' '[]' > $@
 
-\.clangd:
-	@printf 'CompileFlags:\n\tAdd:\n\t\t- "-isystem%s"\n\t\t- "-include %s"\n' 'cosmo/include' 'libc/c.inc' > $@
+\.clangd: $(LOCAL_MAKEFILE)
+	@printf 'CompileFlags:\n\tAdd:\n\t\t- "-isystem%s"\n\t\t- "-include %s"\n' 'cosmocc/include' 'libc/c.inc' > $@
 
 # https://github.com/clangd/clangd/issues/1038#issuecomment-2614169354
 dev: compile_commands.json \.clangd ## Setup dev environment
 
-deps: download-cosmo download-prettyh ## Build/Download dependencies
+deps: download-cosmocc download-prettyh ## Build/Download dependencies
 
 build: deps ## Build
 	@set -eux \
-		&& cosmo/bin/cosmocc -o main main.c
+		&& cosmocc/bin/cosmocc -o main main.c
