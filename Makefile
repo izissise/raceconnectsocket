@@ -54,4 +54,9 @@ deps: download-cosmocc download-prettyh ## Build/Download dependencies
 
 build: deps ## Build
 	@set -eux \
-		&& cosmocc/bin/cosmocc -o main main.c
+		&& cosmocc/bin/cosmocc -Wall -Wextra -Winit-self -O2 -pipe -o main main.c
+
+clean: ## Clean build artifacts
+	@set -eux \
+		&& rm -rf .clangd compile_commands.json pretty.h cosmocc \
+		&& git clean -fdx
