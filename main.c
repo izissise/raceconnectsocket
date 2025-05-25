@@ -1,6 +1,8 @@
 #ifndef _COSMO_SOURCE
 #define _COSMO_SOURCE
 #include <libc/calls/calls.h>
+#include <libc/sysv/consts/af.h>
+#include <stdint.h>
 #include <stdio.h>
 #endif
 #include <assert.h>
@@ -21,18 +23,27 @@
 #define MAX_IFACES 16
 #define MAX_NAMES  512
 
-static void create_thread_connect_to_all_ghi(const string addr, const string port);
+static pthread_t* create_thread_connect_to_all_ghi(const string addr, const string port);
+static pthread_t* create_thread_connect(struct addrinfo *addr);
+static void create_thread_sock_read_write(int fd);
 
-static void gethostinfo(const string host, const string hport, struct addrinfo **res) {
-	struct addrinfo hints;
-	int error;
-
-	memset(&hints, 0, sizeof(hints));
-	hints.ai_flags = AI_CANONNAME;
-	hints.ai_family = AF_UNSPEC;
-	hints.ai_socktype = SOCK_STREAM;
-	error = getaddrinfo(host, hport, &hints, res);
-    fprintf(stderr, "%s %s\n", host, gai_strerror(error));
+void lookup(const string name, const string port, struct addrinfo **ai) {
+  int rc;
+  struct addrinfo hint = {AI_NUMERICSERV, AF_UNSPEC, SOCK_STREAM, IPPROTO_TCP, 0, NULL, NULL, NULL};
+  switch ((rc = getaddrinfo(name, port, &hint, ai))) {
+    case 0:
+      break;
+    case EAI_SYSTEM:
+      perror("getaddrinfo");
+      return;
+    default:
+      fprintf(stderr, "getaddrinfo failed: %d (EAI_%s)\n", rc,
+              gai_strerror(rc));
+      return;
+  }
+  if (!(*ai)) {
+      fprintf(stderr, "%s: %s\n", name, "no results");
+  }
 }
 
 static string *addr6_ifaces() {
@@ -96,13 +107,74 @@ static void* connect_to_all_ghi(void* p) {
     string port = params[1];
     kprintf("%s %s\n", addr, port);
     struct addrinfo *addrs = NULL;
-    gethostinfo(addr, port, &addrs);
+    lookup(addr, port, &addrs);
+    free(p);
+    if (!addrs) {
+        return NULL;
+    }
+    for (struct addrinfo *addrl = addrs; addrl; addrl = addrl->ai_next) {
+        create_thread_connect(addrl);
+    }
+    usleep(8000 * 8000); // todo wait thraeds
+    freeaddrinfo(addrs);
+    return NULL;
+}
+
+static void* connect_to_addr(void* p) {
+    pthread_setname_np(pthread_self(), "connect_to_addr");
+    struct addrinfo *addr = (struct addrinfo*)p;
+    int sockfd = socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
+    if (sockfd < 0) {
+        perror("socket");
+        return NULL;
+    }
+    if (!connect(sockfd, addr->ai_addr, addr->ai_addrlen)) {
+        perror("connect");
+        return NULL;
+    }
+    fprintf(stderr, "Connected!");
+    create_thread_sock_read_write(sockfd);
     return NULL;
 }
 
 static pthread_attr_t* THREAD_ATTR = NULL;
 
-static void create_thread_connect_to_all_ghi(const string addr, const string port) {
+static void* sock_read(void* param) {
+    int fd = (int)param;
+    uint8_t buf[4096];
+    int n;
+    while (!(n = read(fd, buf, 4096))) {
+        write(1, buf, n);
+    }
+    return NULL;
+}
+
+static void* sock_write(void* param) {
+    int fd = (int)param;
+    uint8_t buf[4096];
+    int n;
+    while (!(n = read(0, buf, 4096))) {
+        write(fd, buf, n);
+    }
+    return NULL;
+}
+
+static void create_thread_sock_read_write(int fd) {
+    pthread_t *thr = malloc(sizeof(pthread_t));
+    pthread_t *thw = malloc(sizeof(pthread_t));
+    int rc = 0;
+    if ((rc = pthread_create(thr, THREAD_ATTR, sock_read, (void *)fd))) {
+        fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
+        exit(1);
+    }
+    if ((rc = pthread_create(thw, THREAD_ATTR, sock_write, (void *)fd))) {
+        fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
+        exit(1);
+    }
+    usleep(8000 * 8000); // todo wait thraeds
+}
+
+static pthread_t* create_thread_connect_to_all_ghi(const string addr, const string port) {
     // allocate mem space for threads structs
     pthread_t *th = malloc(sizeof(pthread_t));
     string *params = malloc(2 * sizeof(string));
@@ -113,9 +185,21 @@ static void create_thread_connect_to_all_ghi(const string addr, const string por
         fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
         exit(1);
     }
+    return th;
 }
 
-int main(uint argc, string argv[]) {
+static pthread_t* create_thread_connect(struct addrinfo *addr) {
+    // allocate mem space for threads structs
+    pthread_t *th = malloc(sizeof(pthread_t));
+    int rc = 0;
+    if ((rc = pthread_create(th, THREAD_ATTR, connect_to_addr, (void *)addr))) {
+        fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
+        exit(1);
+    }
+    return th;
+}
+
+int main(int argc, string argv[]) {
     if (argc below 3) {
         fprintf(stderr, "Usage: %s PORT HOST...\n", argv[0]);
         return EXIT_FAILURE;
@@ -165,13 +249,7 @@ int main(uint argc, string argv[]) {
         free(ifaces6);
     }
 
-    usleep(8000 * 8000);
-
-    // let ptr = base_addrs;
-    // while (ptr) {
-    //     fprintf(stdout, "%s\n", ptr->ai_canonname);
-    //     ptr = ptr->ai_next;
-    // }
+    usleep(8000 * 8000); // todo wait thraeds
 
      // destroy threads
     unassert(!pthread_attr_destroy(&attr));
