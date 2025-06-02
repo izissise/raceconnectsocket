@@ -19,6 +19,9 @@ unexport MAKEFLAGS MFLAGS
 ## Cosmo version
 COSMO_VERSION ?= 4.0.2
 
+## Binary output name
+BIN ?= $(notdir $(CURDIR))
+
 # https://marmelab.com/blog/2016/02/29/auto-documented-makefile.html
 help: ## Autoprint this help screen
 	@printf '%s%b%s%b%s\n' '--------------------------------------- ' '\033[31m' 'TARGETS' '\033[39m' ' ---------------------------------------------------'
@@ -52,9 +55,11 @@ dev: compile_commands.json \.clangd ## Setup dev environment
 
 deps: download-cosmocc download-prettyh ## Build/Download dependencies
 
-build: deps ## Build
+$(BIN): deps
 	@set -eux \
-		&& cosmocc/bin/cosmocc -Wall -Wextra -Winit-self -O2 -pipe -o main main.c
+		&& cosmocc/bin/cosmocc -std=c11 -Wall -Wextra -Winit-self -O2 -pipe -o $(BIN) main.c
+
+build: $(BIN) ## Build
 
 clean: ## Clean build artifacts
 	@set -eux \
