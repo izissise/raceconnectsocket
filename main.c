@@ -24,6 +24,9 @@
 
 #define MAX_IFACES 16
 
+#define V2I(a) (int)(uintptr_t)(a)
+#define I2V(a) (void *)(uintptr_t)(a)
+
 // TODO no malloc
 // TODO rename functions
 // TODO cli
@@ -36,10 +39,6 @@ static pthread_t *create_thread_connect_to_all_ghi(const string addr,
                                                    const string port);
 static pthread_t *create_thread_connect(struct addrinfo *addr);
 static void create_one_thread_sock_read_write(int fd);
-
-static inline int v2i(void *a) { return (int)a; }
-
-static inline void *i2v(int a) { return (void *)a; }
 
 void lookup(const string name, const string port, struct addrinfo **ai) {
   int rc;
@@ -149,7 +148,7 @@ static void *connect_to_addr(void *p) {
 }
 
 static void *sock_read(void *param) {
-  int fd = v2i(param);
+  int fd = V2I(param);
   uint8_t buf[4096];
   int n, nw;
   while ((n = read(fd, buf, 4096))) {
@@ -161,7 +160,7 @@ static void *sock_read(void *param) {
 }
 
 static void *sock_write(void *param) {
-  int fd = v2i(param);
+  int fd = V2I(param);
   uint8_t buf[4096];
   int n, nw;
   while ((n = read(0, buf, 4096))) {
@@ -182,11 +181,11 @@ static void create_one_thread_sock_read_write(int fd) {
   pthread_t thr;
   pthread_t thw;
   int rc = 0;
-  if ((rc = pthread_create(&thr, &g_thread_attr, sock_read, i2v(fd)))) {
+  if ((rc = pthread_create(&thr, &g_thread_attr, sock_read, I2V(fd)))) {
     fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
     exit(1);
   }
-  if ((rc = pthread_create(&thw, &g_thread_attr, sock_write, i2v(fd)))) {
+  if ((rc = pthread_create(&thw, &g_thread_attr, sock_write, I2V(fd)))) {
     fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
     exit(1);
   }
