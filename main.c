@@ -1,5 +1,6 @@
 #ifndef _COSMO_SOURCE
 #define _COSMO_SOURCE
+#include <stdint.h>
 #endif
 #include <arpa/inet.h>
 #include <assert.h>
@@ -8,6 +9,7 @@
 #include <libc/atomic.h>
 #include <libc/calls/calls.h>
 #include <libc/sock/sock.h>
+#include <libc/stdalign.h>
 #include <libc/sysv/consts/af.h>
 #include <libc/thread/thread.h>
 #include <netdb.h>
@@ -30,14 +32,12 @@
 // TODO no malloc
 // TODO rename functions
 // TODO cli
-// TODO rename project
 
 atomic_uint g_lock = 0; // global lock to have only one connected
 static pthread_attr_t g_thread_attr;
 
 static pthread_t *create_thread_connect_to_all_ghi(const string addr,
                                                    const string port);
-static pthread_t *create_thread_connect(struct addrinfo *addr);
 static void create_one_thread_sock_read_write(int fd);
 
 void lookup(const string name, const string port, struct addrinfo **ai) {
@@ -108,26 +108,6 @@ static void addr6_on_all_ifaces(const string addr, const string port,
   }
 }
 
-static void *connect_to_all_ghi(void *p) {
-  pthread_setname_np(pthread_self(), "connect2allghi");
-  string *params = (string *)p;
-  string addr = params[0];
-  string port = params[1];
-  kprintf("%s %s\n", addr, port);
-  struct addrinfo *addrs = NULL;
-  lookup(addr, port, &addrs);
-  free(p);
-  if (!addrs) {
-    return NULL;
-  }
-  for (struct addrinfo *addrl = addrs; addrl; addrl = addrl->ai_next) {
-    create_thread_connect(addrl);
-  }
-  usleep(8000 * 8000); // todo wait thraeds
-  freeaddrinfo(addrs);
-  return NULL;
-}
-
 static void *connect_to_addr(void *p) {
   pthread_setname_np(pthread_self(), "connect2addr");
   struct addrinfo *addr = (struct addrinfo *)p;
@@ -144,6 +124,51 @@ static void *connect_to_addr(void *p) {
   create_one_thread_sock_read_write(sockfd);
   // shutdown(sockfd);
   close(sockfd);
+  return NULL;
+}
+
+static void *connect_to_all_ghi(void *p) {
+  pthread_setname_np(pthread_self(), "connect2allghi");
+  string *params = (string *)p;
+  string addr = params[0];
+  string port = params[1];
+  kprintf("%s %s\n", addr, port);
+  struct addrinfo *addrs = NULL;
+  lookup(addr, port, &addrs);
+  free(p);
+  if (!addrs) {
+    return NULL;
+  }
+  let rc = 0;
+  let thcount = 0;
+  let stride = 0;
+  void *ret = NULL;
+  pthread_t *th = NULL;
+  for (struct addrinfo *addrl = addrs; addrl; addrl = addrl->ai_next) {
+    if (th and !stride) {
+      ret = alloca(sizeof(pthread_t));
+      stride = (uintptr_t)th - (uintptr_t)ret;
+      th = ret;
+      ret = NULL;
+    } else {
+      th = alloca(sizeof(pthread_t));
+    }
+    if ((rc = pthread_create(th, &g_thread_attr, connect_to_addr,
+                             (void *)addrl))) {
+      fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
+      exit(1);
+    }
+    thcount += 1;
+  }
+  thcount -= 1;
+  while (thcount >= 0) {
+    pthread_t *thid = (pthread_t *)(((uint8_t *)th) + thcount * stride);
+    if (pthread_join(*thid, &ret) < 0) {
+      perror("join");
+    }
+    thcount -= 1;
+  }
+  freeaddrinfo(addrs);
   return NULL;
 }
 
@@ -214,33 +239,19 @@ static pthread_t *create_thread_connect_to_all_ghi(const string addr,
   return th;
 }
 
-static pthread_t *create_thread_connect(struct addrinfo *addr) {
-  // allocate mem space for threads structs
-  pthread_t *th = malloc(sizeof(pthread_t));
-  int rc = 0;
-  if ((rc =
-           pthread_create(th, &g_thread_attr, connect_to_addr, (void *)addr))) {
-    fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
-    exit(1);
-  }
-  return th;
-}
-
 int main(int argc, string argv[]) {
   if (argc below 3) {
     fprintf(stderr, "Usage: %s PORT HOST...\n", argv[0]);
     return EXIT_FAILURE;
   }
 
+  ShowCrashReports();
+
   // __pledge_mode = PLEDGE_PENALTY_RETURN_EPERM;  // c. greenbean --strace
   // unveil("/dev/null", "rw");
+  // unveil("/proc/net", "r"); // should automatically added by pledge
   // unveil(0, 0);
-  // pledge("stdio inet", 0);
-
-  // initialize our synchronization data structures, which were written
-  // by mike burrows in a library called *nsync we've tailored for libc
-  // unassert(!pthread_cond_init(&statuscond, 0));
-  // unassert(!pthread_mutex_init(&statuslock, 0));
+  // pledge("stdio rpath inet dns", 0);
 
   sigset_t block;
   sigemptyset(&block);
