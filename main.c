@@ -1,6 +1,5 @@
 #ifndef _COSMO_SOURCE
 #define _COSMO_SOURCE
-#include <stdint.h>
 #endif
 #include <arpa/inet.h>
 #include <assert.h>
@@ -24,8 +23,6 @@
 #define IFNAMSIZ 16
 #endif
 
-#define MAX_IFACES 16
-
 #define V2I(a) (int)(uintptr_t)(a)
 #define I2V(a) (void *)(uintptr_t)(a)
 
@@ -33,12 +30,8 @@
 // TODO rename functions
 // TODO cli
 
-atomic_uint g_lock = 0; // global lock to have only one connected
+atomic_uint g_lock = false; // global lock to have only one connected
 static pthread_attr_t g_thread_attr;
-
-static pthread_t *create_thread_connect_to_all_ghi(const string addr,
-                                                   const string port);
-static void create_one_thread_sock_read_write(int fd);
 
 void lookup(const string name, const string port, struct addrinfo **ai) {
   int rc;
@@ -59,52 +52,53 @@ void lookup(const string name, const string port, struct addrinfo **ai) {
   }
 }
 
-static string *addr6_ifaces(string *arr) {
-  struct ifaddrs *ifaddr;
-  if (getifaddrs(&ifaddr) == -1) {
-    perror("getifaddrs");
-    exit(EXIT_FAILURE);
-  }
-  struct ifaddrs *ifaces = ifaddr;
-  let i = 0;
-  while (ifaces && arr[i]) {
-    if (ifaces->ifa_addr->sa_family == AF_INET6) {
-      // check not already present
-      let j = 0;
-      bool duplicate = false;
-      while (arr[j]) {
-        if (!strncmp(arr[j], ifaces->ifa_name, IFNAMSIZ)) {
-          duplicate = true;
-          break;
-        }
-        ++j;
-      }
-      if (not duplicate) {
-        strncpy(arr[i], ifaces->ifa_name, IFNAMSIZ);
-        ++i;
-      }
+static void *sock_read(void *param) {
+  int fd = V2I(param);
+  uint8_t buf[4096];
+  int n, nw;
+  while ((n = read(fd, buf, 4096))) {
+    while (((nw = write(1, buf, n)) < n) && (nw >= 0)) {
+      n -= nw;
     }
-    ifaces = ifaces->ifa_next;
   }
-  arr[i] = NULL;
-  freeifaddrs(ifaddr);
-  return arr;
+  return NULL;
 }
 
-static void addr6_on_all_ifaces(const string addr, const string port,
-                                const string *ifaces) {
-  byte e[IFNAMSIZ + 64];
-  let len = strlen(addr);
-  while (*ifaces) {
-    let if_len = strlen(*ifaces);
-    strncpy(&e[1], addr, 44);
-    strncpy(&e[len + 2], *ifaces, IFNAMSIZ);
-    e[0] = '[';
-    e[len + 1] = '%';
-    e[len + 2 + if_len] = ']';
-    e[len + 3 + if_len] = '\0';
-    create_thread_connect_to_all_ghi(strdup(e), port);
-    ++ifaces;
+static void *sock_write(void *param) {
+  int fd = V2I(param);
+  uint8_t buf[4096];
+  int n, nw;
+  while ((n = read(0, buf, 4096))) {
+    while (((nw = write(fd, buf, n)) < n) && (nw >= 0)) {
+      n -= nw;
+    }
+  }
+  return NULL;
+}
+
+static void create_one_thread_sock_read_write(int fd) {
+  if (atomic_exchange_explicit(&g_lock, true,
+                               memory_order_acquire)) { // already connected
+    return;
+  }
+
+  pthread_t thr;
+  pthread_t thw;
+  int rc = 0;
+  if ((rc = pthread_create(&thr, &g_thread_attr, sock_read, I2V(fd)))) {
+    fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
+    exit(1);
+  }
+  if ((rc = pthread_create(&thw, &g_thread_attr, sock_write, I2V(fd)))) {
+    fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
+    exit(1);
+  }
+  void *ret = NULL;
+  if (pthread_join(thr, &ret) < 0) {
+    perror("join");
+  }
+  if (pthread_join(thw, &ret) < 0) {
+    perror("join");
   }
 }
 
@@ -120,7 +114,6 @@ static void *connect_to_addr(void *p) {
     perror("connect");
     return NULL;
   }
-  fprintf(stderr, "Connected!");
   create_one_thread_sock_read_write(sockfd);
   // shutdown(sockfd);
   close(sockfd);
@@ -132,7 +125,6 @@ static void *connect_to_all_ghi(void *p) {
   string *params = (string *)p;
   string addr = params[0];
   string port = params[1];
-  kprintf("%s %s\n", addr, port);
   struct addrinfo *addrs = NULL;
   lookup(addr, port, &addrs);
   free(p);
@@ -172,61 +164,84 @@ static void *connect_to_all_ghi(void *p) {
   return NULL;
 }
 
-static void *sock_read(void *param) {
-  int fd = V2I(param);
-  uint8_t buf[4096];
-  int n, nw;
-  while ((n = read(fd, buf, 4096))) {
-    while (((nw = write(1, buf, n)) < n) && (nw >= 0)) {
-      n -= nw;
-    }
-  }
-  return NULL;
-}
-
-static void *sock_write(void *param) {
-  int fd = V2I(param);
-  uint8_t buf[4096];
-  int n, nw;
-  while ((n = read(0, buf, 4096))) {
-    while (((nw = write(fd, buf, n)) < n) && (nw >= 0)) {
-      n -= nw;
-    }
-  }
-  return NULL;
-}
-
-static void create_one_thread_sock_read_write(int fd) {
-  if (atomic_exchange_explicit(&g_lock, 1, memory_order_acquire) >
-      0) { // already connected
-    return;
-  }
-
-  fprintf(stderr, "Read write on %d\n", fd);
-  pthread_t thr;
-  pthread_t thw;
-  int rc = 0;
-  if ((rc = pthread_create(&thr, &g_thread_attr, sock_read, I2V(fd)))) {
-    fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
-    exit(1);
-  }
-  if ((rc = pthread_create(&thw, &g_thread_attr, sock_write, I2V(fd)))) {
-    fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
-    exit(1);
-  }
+static void *connect_to_all_linklocal6(void *p) {
+  pthread_setname_np(pthread_self(), "connect2allll");
+  string *params = (string *)p;
+  struct ifaddrs *ifaddr6 = (struct addrinfo *)params[0];
+  string addr = params[1];
+  string port = params[2];
+  struct addrinfo *addrl;
+  let rc = 0;
+  let thcount = 0;
+  let stride = 0;
   void *ret = NULL;
-  if (pthread_join(thr, &ret) < 0) {
-    perror("join");
+  pthread_t *th = NULL;
+
+  while (ifaddr6) {
+    if (ifaddr6->ifa_addr->sa_family != AF_INET6 /* or not link_local */) {
+      ifaddr6 = ifaddr6->ifa_next;
+      continue;
+    }
+    if (th and !stride) {
+      ret = alloca(sizeof(pthread_t) + sizeof(struct addrinfo) +
+                   sizeof(struct sockaddr_in6));
+      stride = (uintptr_t)th - (uintptr_t)ret;
+      ret = NULL;
+      th = ret;
+    } else {
+      th = alloca(sizeof(pthread_t) + sizeof(struct addrinfo) +
+                  sizeof(struct sockaddr_in6));
+    }
+    addrl = (struct addrinfo *)(uint8_t *)th + sizeof(pthread_t);
+    addrl->ai_family = AF_INET6;
+    addrl->ai_socktype = SOCK_STREAM;
+    addrl->ai_protocol = IPPROTO_TCP;
+    addrl->ai_addrlen = sizeof(struct sockaddr_in6);
+    addrl->ai_addr = (struct sockaddr *)(uint8_t *)th + sizeof(pthread_t) +
+                     sizeof(struct addrinfo);
+    memcpy(addrl->ai_addr, ifaddr6->ifa_addr, addrl->ai_addrlen);
+    ((struct sockaddr_in6 *)addrl->ai_addr)->sin6_port = atoi(port);
+    ((struct sockaddr_in6 *)addrl->ai_addr)->sin6_addr =
+        XXX; // TODO target addr
+    if ((rc = pthread_create(th, &g_thread_attr, connect_to_addr,
+                             (void *)addrl))) {
+      fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
+      exit(1);
+    }
+    thcount += 1;
+    ifaddr6 = ifaddr6->ifa_next;
   }
-  if (pthread_join(thw, &ret) < 0) {
-    perror("join");
+  thcount -= 1;
+  while (thcount >= 0) {
+    pthread_t *thid = (pthread_t *)(((uint8_t *)th) + thcount * stride);
+    if (pthread_join(*thid, &ret) < 0) {
+      perror("join");
+    }
+    thcount -= 1;
+  }
+  return NULL;
+}
+
+static void create_thread_connect_to_all_linklocal6(pthread_t *th,
+                                                    struct ifaddrs *ifaddr6,
+                                                    const string addr,
+                                                    const string port) {
+  // allocate mem space for threads structs
+  string *params = malloc(3 * sizeof(void *));
+  params[0] = (void *)ifaddr6;
+  params[1] = (void *)addr;
+  params[2] = (void *)port;
+  int rc = 0;
+  if ((rc = pthread_create(th, &g_thread_attr, connect_to_all_linklocal6,
+                           (void *)params))) {
+    fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
+    exit(1);
   }
 }
 
-static pthread_t *create_thread_connect_to_all_ghi(const string addr,
-                                                   const string port) {
+static void create_thread_connect_to_all_ghi(pthread_t *th, const string addr,
+                                             const string port) {
   // allocate mem space for threads structs
-  pthread_t *th = malloc(sizeof(pthread_t));
   string *params = malloc(2 * sizeof(string));
   params[0] = addr;
   params[1] = port;
@@ -236,7 +251,6 @@ static pthread_t *create_thread_connect_to_all_ghi(const string addr,
     fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
     exit(1);
   }
-  return th;
 }
 
 int main(int argc, string argv[]) {
@@ -266,28 +280,43 @@ int main(int argc, string argv[]) {
 
   let port = argv[1];
 
-  string ifaces[(MAX_IFACES + 1) * sizeof(string)];
-  ifaces[MAX_IFACES] = NULL;
-  char ifaces_names[MAX_IFACES * (IFNAMSIZ + 1)];
-  for (let i = 0; i < MAX_IFACES; i++) {
-    ifaces[i] = &ifaces_names[i * (IFNAMSIZ + 1)];
-  }
-  string *ifaces6 = NULL;
+  pthread_t threads[argc - 2];
+
+  struct ifaddrs *ifaddr6 = NULL;
+
+  let i = 0;
   foreach (a, string, argc - 2, &argv[2]) {
     if (startswith(*a, "fe80::")) {
-      if (ifaces6 == NULL) {
-        ifaces6 = addr6_ifaces(ifaces);
+      if (ifaddr6 == NULL) {
+        if (getifaddrs(&ifaddr6) == -1) {
+          perror("getifaddrs");
+          exit(EXIT_FAILURE);
+        }
       }
-      addr6_on_all_ifaces(*a, port, ifaces6);
+      create_thread_connect_to_all_linklocal6(&threads[i], ifaddr6, *a, port);
     } else {
-      create_thread_connect_to_all_ghi(*a, port);
+      create_thread_connect_to_all_ghi(&threads[i], *a, port);
     }
+    i += 1;
   }
 
-  usleep(8000 * 8000); // todo wait thraeds
+  // join threads
+  void *ret = NULL;
+  foreach (th, pthread_t, i, threads) {
+    if (pthread_join(*th, &ret) < 0) {
+      perror("join");
+    }
+  }
 
   // destroy threads
   unassert(!pthread_attr_destroy(&g_thread_attr));
 
-  return EXIT_SUCCESS;
+  if (ifaddr6) {
+    freeifaddrs(ifaddr6);
+  }
+
+  if (atomic_exchange_explicit(&g_lock, true, memory_order_acquire)) {
+    return EXIT_SUCCESS;
+  }
+  return EXIT_FAILURE;
 }
