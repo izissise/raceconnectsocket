@@ -22,7 +22,11 @@
 #include <libc/thread/thread2.h>
 #include <third_party/musl/netdb.h>
 
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#undef defer
 #include "pretty.h"
+#pragma GCC diagnostic pop
 
 #ifndef IFNAMSIZ
 #define IFNAMSIZ 16
@@ -169,8 +173,7 @@ static void *connect_to_all_ghi(void *p) {
     // if (IN6_IS_ADDR_LINKLOCAL(addrl->ai_addr)) { // TODO
     //   func = connect_to_all_linklocal6;
     // }
-    if ((rc = pthread_create(th, &g_thread_attr, connect_to_addr,
-                             (void *)addrl))) {
+    if ((rc = pthread_create(th, &g_thread_attr, func, (void *)addrl))) {
       fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
       exit(1);
     }
@@ -195,10 +198,10 @@ static void *connect_to_all_linklocal6(void *p) {
   if (ifaddr6 == NULL) {
     if (getifaddrs(&ifaddr6) == -1) {
       perror("getifaddrs");
-      exit(EXIT_FAILURE);
+      return NULL;
     }
-    struct ifaddrs *prev_ifaddr6 = (struct ifaddrs *)atomic_exchange_explicit(
-        &g_ifaddr6, (uintptr_t)ifaddr6, memory_order_acquire);
+    atomic_exchange_explicit(&g_ifaddr6, (uintptr_t)ifaddr6,
+                             memory_order_acquire);
   }
 
   string addr = (string)g_argv[(uintptr_t)p & 0xffff];
@@ -213,7 +216,8 @@ static void *connect_to_all_linklocal6(void *p) {
 
   while (ifaddr6) {
     if (ifaddr6->ifa_addr->sa_family != AF_INET6 ||
-        !IN6_IS_ADDR_LINKLOCAL(ifaddr6->ifa_addr)) {
+        !IN6_IS_ADDR_LINKLOCAL(
+            &((struct sockaddr_in6 *)ifaddr6->ifa_addr)->sin6_addr)) {
       ifaddr6 = ifaddr6->ifa_next;
       continue;
     }
@@ -221,8 +225,8 @@ static void *connect_to_all_linklocal6(void *p) {
       ret = alloca(sizeof(pthread_t) + sizeof(struct addrinfo) +
                    sizeof(struct sockaddr_in6));
       stride = (uintptr_t)bptr - (uintptr_t)ret;
-      ret = NULL;
       bptr = (uintptr_t)ret;
+      ret = NULL;
     } else {
       bptr = (uintptr_t)alloca(sizeof(pthread_t) + sizeof(struct addrinfo) +
                                sizeof(struct sockaddr_in6));
@@ -235,7 +239,7 @@ static void *connect_to_all_linklocal6(void *p) {
     addrl->ai_addr =
         (struct sockaddr *)(bptr + sizeof(pthread_t) + sizeof(struct addrinfo));
     memcpy(addrl->ai_addr, ifaddr6->ifa_addr, addrl->ai_addrlen);
-    ((struct sockaddr_in6 *)addrl->ai_addr)->sin6_port = atoi(port);
+    ((struct sockaddr_in6 *)addrl->ai_addr)->sin6_port = htons(atoi(port));
     inet_pton(AF_INET6, addr,
               &(((struct sockaddr_in6 *)addrl->ai_addr)->sin6_addr));
     if ((rc = pthread_create((pthread_t *)bptr, &g_thread_attr, connect_to_addr,
@@ -278,9 +282,9 @@ static void create_thread_and_connect(pthread_t *th, uint16_t addr_idx,
   }
 }
 
-static void sig_handler(int _signo) {
+static void sig_handler(int signo) {
   if (pthread_equal(pthread_self(), g_main_thread)) {
-    _exit(128 + _signo); // Exit with standard signal exit code
+    _exit(128 + signo); // Exit with standard signal exit code
   }
   // else: no-op to just interrupt blocking calls like read()
 }
