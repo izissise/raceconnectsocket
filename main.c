@@ -1,23 +1,26 @@
 #ifndef _COSMO_SOURCE
 #define _COSMO_SOURCE
 #endif
-#include <arpa/inet.h>
-#include <assert.h>
 #include <cosmo.h>
-#include <ifaddrs.h>
+#include <libc/assert.h>
 #include <libc/atomic.h>
 #include <libc/calls/calls.h>
+#include <libc/calls/struct/sigaction.h>
+#include <libc/calls/struct/sigset.h>
+#include <libc/intrin/atomic.h>
+#include <libc/sock/ifaddrs.h>
 #include <libc/sock/in.h>
 #include <libc/sock/sock.h>
+#include <libc/sock/struct/sockaddr6.h>
 #include <libc/stdalign.h>
 #include <libc/sysv/consts/af.h>
+#include <libc/sysv/consts/ipproto.h>
 #include <libc/sysv/consts/shut.h>
+#include <libc/sysv/consts/sig.h>
+#include <libc/sysv/consts/sock.h>
 #include <libc/thread/thread.h>
-#include <netdb.h>
-#include <pthread.h>
-#include <signal.h>
-#include <stdatomic.h>
-#include <sys/types.h>
+#include <libc/thread/thread2.h>
+#include <third_party/musl/netdb.h>
 
 #include "pretty.h"
 
@@ -31,6 +34,7 @@
 // TODO rename functions
 // TODO cli
 
+static pthread_t g_main_thread;
 static atomic_uint g_lock = false; // global lock to have only one connected
 static atomic_uintptr_t g_ifaddr6 =
     (uintptr_t)NULL; // global pointer for ifaces
@@ -275,17 +279,21 @@ static void create_thread_and_connect(pthread_t *th, uint16_t addr_idx,
 }
 
 static void sig_handler(int _signo) {
-  // No-op handler to interrupt read()
+  if (pthread_equal(pthread_self(), g_main_thread)) {
+    _exit(128 + _signo); // Exit with standard signal exit code
+  }
+  // else: no-op to just interrupt blocking calls like read()
 }
 
 int main(int argc, string argv[]) {
+  g_main_thread = pthread_self();
   g_argv = argv;
   if (argc below 3) {
     fprintf(stderr, "Usage: %s PORT HOST...\n", argv[0]);
     return EXIT_FAILURE;
   }
 
-  ShowCrashReports();
+  // ShowCrashReports();
 
   // __pledge_mode = PLEDGE_PENALTY_RETURN_EPERM;  // c. greenbean --strace
   // unveil("/dev/null", "rw");
