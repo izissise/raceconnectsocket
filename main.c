@@ -50,20 +50,22 @@ static void *fd_transfer(void *param) {
   int fd_out = info->fd_out;
   uint8_t buf[16384];
   int n, nw;
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGINT);
+  pthread_sigmask(SIG_UNBLOCK, &set, NULL);
   n = 1;
   while (n && !atomic_load(&g_conn_closed)) {
-    if ((n = read(fd_in, buf, 16384))) {
+    if ((n = read(fd_in, buf, 16384)) > 0) {
       while (((nw = write(fd_out, buf, n)) < n) && (nw >= 0)) {
         n -= nw;
       }
-      printf("n %d\n", n);
-      if ((n == 0 || nw < 0) && errno != EAGAIN) {
-        atomic_exchange_explicit(&g_conn_closed, true, memory_order_acquire);
-        break;
-      }
+    }
+    if ((n <= 0 || nw < 0) && errno != EAGAIN) {
+      atomic_exchange_explicit(&g_conn_closed, true, memory_order_acquire);
+      break;
     }
   }
-  atomic_exchange_explicit(&g_conn_closed, true, memory_order_acquire);
   pthread_kill(*(info->other_thread), SIGINT); // signal other
   return NULL;
 }
@@ -110,7 +112,6 @@ static void *connect_to_addr(void *p) {
     perror("connect");
     return NULL;
   }
-  println("connected !!");
   create_one_thread_sock_read_write(sockfd);
   // shutdown(sockfd);
   close(sockfd);
@@ -273,6 +274,10 @@ static void create_thread_and_connect(pthread_t *th, uint16_t addr_idx,
   }
 }
 
+static void sig_handler(int _signo) {
+  // No-op handler to interrupt read()
+}
+
 int main(int argc, string argv[]) {
   g_argv = argv;
   if (argc below 3) {
@@ -291,9 +296,14 @@ int main(int argc, string argv[]) {
   sigset_t block;
   sigemptyset(&block);
   sigaddset(&block, SIGPIPE);
-  sigaddset(&block, SIGINT);
   sigaddset(&block, SIGHUP);
   sigaddset(&block, SIGQUIT);
+  struct sigaction sa;
+  sa.sa_handler = sig_handler;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0; // <- no SA_RESTART
+  sigaction(SIGINT, &sa, NULL);
+
   unassert(!pthread_attr_init(&g_thread_attr));
   unassert(!pthread_attr_setstacksize(&g_thread_attr, 65536 - getpagesize()));
   unassert(!pthread_attr_setguardsize(&g_thread_attr, getpagesize()));
