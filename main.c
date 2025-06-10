@@ -11,6 +11,7 @@
 #include <libc/sock/sock.h>
 #include <libc/stdalign.h>
 #include <libc/sysv/consts/af.h>
+#include <libc/sysv/consts/shut.h>
 #include <libc/thread/thread.h>
 #include <netdb.h>
 #include <pthread.h>
@@ -30,51 +31,40 @@
 // TODO rename functions
 // TODO cli
 
-atomic_uint g_lock = false; // global lock to have only one connected
-atomic_uintptr_t g_ifaddr6 = (uintptr_t)NULL; // global pointer for ifaces
+static atomic_uint g_lock = false; // global lock to have only one connected
+static atomic_uintptr_t g_ifaddr6 =
+    (uintptr_t)NULL; // global pointer for ifaces
 static pthread_attr_t g_thread_attr;
 static string *g_argv = NULL; // global arg ptr
+static atomic_uint g_conn_closed = false;
 
-void lookup(const string name, const string port, struct addrinfo **ai) {
-  int rc;
-  struct addrinfo hint = {
-      AI_NUMERICSERV, AF_UNSPEC, SOCK_STREAM, IPPROTO_TCP, 0, NULL, NULL, NULL};
-  switch ((rc = getaddrinfo(name, port, &hint, ai))) {
-  case 0:
-    break;
-  case EAI_SYSTEM:
-    perror("getaddrinfo");
-    return;
-  default:
-    fprintf(stderr, "getaddrinfo failed: %d (EAI_%s)\n", rc, gai_strerror(rc));
-    return;
-  }
-  if (!(*ai)) {
-    fprintf(stderr, "%s: %s\n", name, "no results");
-  }
-}
+struct fdt_info {
+  int fd_in;
+  int fd_out;
+  pthread_t *other_thread;
+};
 
-static void *sock_read(void *param) {
-  int fd = V2I(param);
-  uint8_t buf[4096];
+static void *fd_transfer(void *param) {
+  struct fdt_info *info = (struct fdt_info *)param;
+  int fd_in = info->fd_in;
+  int fd_out = info->fd_out;
+  uint8_t buf[16384];
   int n, nw;
-  while ((n = read(fd, buf, 4096))) {
-    while (((nw = write(1, buf, n)) < n) && (nw >= 0)) {
-      n -= nw;
+  n = 1;
+  while (n && !atomic_load(&g_conn_closed)) {
+    if ((n = read(fd_in, buf, 16384))) {
+      while (((nw = write(fd_out, buf, n)) < n) && (nw >= 0)) {
+        n -= nw;
+      }
+      printf("n %d\n", n);
+      if ((n == 0 || nw < 0) && errno != EAGAIN) {
+        atomic_exchange_explicit(&g_conn_closed, true, memory_order_acquire);
+        break;
+      }
     }
   }
-  return NULL;
-}
-
-static void *sock_write(void *param) {
-  int fd = V2I(param);
-  uint8_t buf[4096];
-  int n, nw;
-  while ((n = read(0, buf, 4096))) {
-    while (((nw = write(fd, buf, n)) < n) && (nw >= 0)) {
-      n -= nw;
-    }
-  }
+  atomic_exchange_explicit(&g_conn_closed, true, memory_order_acquire);
+  pthread_kill(*(info->other_thread), SIGINT); // signal other
   return NULL;
 }
 
@@ -86,12 +76,16 @@ static void create_one_thread_sock_read_write(int fd) {
 
   pthread_t thr;
   pthread_t thw;
+
+  struct fdt_info ir = {fd, 1, &thw};
+  struct fdt_info iw = {0, fd, &thr};
+
   int rc = 0;
-  if ((rc = pthread_create(&thr, &g_thread_attr, sock_read, I2V(fd)))) {
+  if ((rc = pthread_create(&thr, &g_thread_attr, fd_transfer, (void *)(&ir)))) {
     fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
     exit(1);
   }
-  if ((rc = pthread_create(&thw, &g_thread_attr, sock_write, I2V(fd)))) {
+  if ((rc = pthread_create(&thw, &g_thread_attr, fd_transfer, (void *)(&iw)))) {
     fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
     exit(1);
   }
@@ -123,13 +117,31 @@ static void *connect_to_addr(void *p) {
   return NULL;
 }
 
+static void lookup(const string name, const string port, struct addrinfo **ai) {
+  int rc;
+  struct addrinfo hint = {
+      AI_NUMERICSERV, AF_UNSPEC, SOCK_STREAM, IPPROTO_TCP, 0, NULL, NULL, NULL};
+  switch ((rc = getaddrinfo(name, port, &hint, ai))) {
+  case 0:
+    break;
+  case EAI_SYSTEM:
+    perror("getaddrinfo");
+    return;
+  default:
+    fprintf(stderr, "getaddrinfo failed: %d (EAI_%s)\n", rc, gai_strerror(rc));
+    return;
+  }
+  if (!(*ai)) {
+    fprintf(stderr, "%s: %s\n", name, "no results");
+  }
+}
+
 static void *connect_to_all_ghi(void *p) {
   pthread_setname_np(pthread_self(), "connect2allghi");
   string addr = (string)g_argv[(uintptr_t)p & 0xffff];
   string port = (string)g_argv[((uintptr_t)p >> 16) & 0xffff];
   struct addrinfo *addrs = NULL;
   lookup(addr, port, &addrs);
-  free(p);
   if (!addrs) {
     return NULL;
   }
@@ -192,7 +204,7 @@ static void *connect_to_all_linklocal6(void *p) {
   let thcount = 0;
   let stride = 0;
   void *ret = NULL;
-  pthread_t *th = NULL;
+  uintptr_t bptr = (uintptr_t)NULL;
 
   while (ifaddr6) {
     if (ifaddr6->ifa_addr->sa_family != AF_INET6 ||
@@ -200,28 +212,28 @@ static void *connect_to_all_linklocal6(void *p) {
       ifaddr6 = ifaddr6->ifa_next;
       continue;
     }
-    if (th and !stride) {
+    if (bptr and !stride) {
       ret = alloca(sizeof(pthread_t) + sizeof(struct addrinfo) +
                    sizeof(struct sockaddr_in6));
-      stride = (uintptr_t)th - (uintptr_t)ret;
+      stride = (uintptr_t)bptr - (uintptr_t)ret;
       ret = NULL;
-      th = ret;
+      bptr = (uintptr_t)ret;
     } else {
-      th = alloca(sizeof(pthread_t) + sizeof(struct addrinfo) +
-                  sizeof(struct sockaddr_in6));
+      bptr = (uintptr_t)alloca(sizeof(pthread_t) + sizeof(struct addrinfo) +
+                               sizeof(struct sockaddr_in6));
     }
-    addrl = (struct addrinfo *)(uint8_t *)th + sizeof(pthread_t);
+    addrl = (struct addrinfo *)(bptr + sizeof(pthread_t));
     addrl->ai_family = AF_INET6;
     addrl->ai_socktype = SOCK_STREAM;
     addrl->ai_protocol = IPPROTO_TCP;
     addrl->ai_addrlen = sizeof(struct sockaddr_in6);
-    addrl->ai_addr = (struct sockaddr *)(uint8_t *)th + sizeof(pthread_t) +
-                     sizeof(struct addrinfo);
+    addrl->ai_addr =
+        (struct sockaddr *)(bptr + sizeof(pthread_t) + sizeof(struct addrinfo));
     memcpy(addrl->ai_addr, ifaddr6->ifa_addr, addrl->ai_addrlen);
     ((struct sockaddr_in6 *)addrl->ai_addr)->sin6_port = atoi(port);
     inet_pton(AF_INET6, addr,
               &(((struct sockaddr_in6 *)addrl->ai_addr)->sin6_addr));
-    if ((rc = pthread_create(th, &g_thread_attr, connect_to_addr,
+    if ((rc = pthread_create((pthread_t *)bptr, &g_thread_attr, connect_to_addr,
                              (void *)addrl))) {
       fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
       exit(1);
@@ -231,7 +243,7 @@ static void *connect_to_all_linklocal6(void *p) {
   }
   thcount -= 1;
   while (thcount >= 0) {
-    pthread_t *thid = (pthread_t *)(((uint8_t *)th) + thcount * stride);
+    pthread_t *thid = (pthread_t *)(bptr + thcount * stride);
     if (pthread_join(*thid, &ret) < 0) {
       perror("join");
     }
@@ -278,6 +290,7 @@ int main(int argc, string argv[]) {
 
   sigset_t block;
   sigemptyset(&block);
+  sigaddset(&block, SIGPIPE);
   sigaddset(&block, SIGINT);
   sigaddset(&block, SIGHUP);
   sigaddset(&block, SIGQUIT);
@@ -287,11 +300,9 @@ int main(int argc, string argv[]) {
   unassert(!pthread_attr_setsigmask_np(&g_thread_attr, &block));
   unassert(!pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, 0));
 
-  let port = argv[1];
-
   pthread_t threads[argc - 2];
 
-  let j = 0;
+  size_t j = 0;
   for (let i = 2; i < argc; i++) {
     create_thread_and_connect(&threads[j], i, 1);
     j += 1;
