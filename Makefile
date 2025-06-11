@@ -57,7 +57,7 @@ deps: download-cosmocc download-prettyh ## Build/Download dependencies
 
 $(BIN): deps
 	@set -eux \
-		&& cosmocc/bin/cosmocc -std=c11 -Wall -Wextra -Winit-self -O2 -pipe -o $(BIN) main.c
+		&& cosmocc/bin/cosmocc -mcosmo -std=c11 -Wall -Wextra -Winit-self -O2 -pipe -o $(BIN) main.c
 
 build: $(BIN) ## Build
 

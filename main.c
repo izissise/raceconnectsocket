@@ -116,6 +116,7 @@ static void *connect_to_addr(void *p) {
     perror("socket");
     return NULL;
   }
+  // TODO timeout (spawn a thread that will sigalarm this thread)
   if (connect(sockfd, addr->ai_addr, addr->ai_addrlen)) {
     perror("connect");
     return NULL;
@@ -145,6 +146,8 @@ static void lookup(const string name, const string port, struct addrinfo **ai) {
   }
 }
 
+static void *connect_to_all_linklocal6_s(void *p);
+
 static void *connect_to_all_ghi(void *p) {
   pthread_setname_np(pthread_self(), "connect2allghi");
   string addr = (string)g_argv[(uintptr_t)p & 0xffff];
@@ -170,9 +173,9 @@ static void *connect_to_all_ghi(void *p) {
       th = alloca(sizeof(pthread_t));
     }
     func = connect_to_addr;
-    // if (IN6_IS_ADDR_LINKLOCAL(addrl->ai_addr)) { // TODO
-    //   func = connect_to_all_linklocal6;
-    // }
+    if (IN6_IS_ADDR_LINKLOCAL(addrl->ai_addr)) {
+      func = connect_to_all_linklocal6_s;
+    }
     if ((rc = pthread_create(th, &g_thread_attr, func, (void *)addrl))) {
       fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
       exit(1);
@@ -191,21 +194,18 @@ static void *connect_to_all_ghi(void *p) {
   return NULL;
 }
 
-static void *connect_to_all_linklocal6(void *p) {
+static void connect_to_all_linklocal6(struct in6_addr *addr, uint16_t port) {
   pthread_setname_np(pthread_self(), "connect2allll");
 
   struct ifaddrs *ifaddr6 = (struct ifaddrs *)atomic_load(&g_ifaddr6);
   if (ifaddr6 == NULL) {
     if (getifaddrs(&ifaddr6) == -1) {
       perror("getifaddrs");
-      return NULL;
+      return;
     }
     atomic_exchange_explicit(&g_ifaddr6, (uintptr_t)ifaddr6,
                              memory_order_acquire);
   }
-
-  string addr = (string)g_argv[(uintptr_t)p & 0xffff];
-  string port = (string)g_argv[((uintptr_t)p >> 16) & 0xffff];
 
   struct addrinfo *addrl;
   let rc = 0;
@@ -238,10 +238,10 @@ static void *connect_to_all_linklocal6(void *p) {
     addrl->ai_addrlen = sizeof(struct sockaddr_in6);
     addrl->ai_addr =
         (struct sockaddr *)(bptr + sizeof(pthread_t) + sizeof(struct addrinfo));
+    ((struct sockaddr_in6 *)addrl->ai_addr)->sin6_port = port;
     memcpy(addrl->ai_addr, ifaddr6->ifa_addr, addrl->ai_addrlen);
-    ((struct sockaddr_in6 *)addrl->ai_addr)->sin6_port = htons(atoi(port));
-    inet_pton(AF_INET6, addr,
-              &(((struct sockaddr_in6 *)addrl->ai_addr)->sin6_addr));
+    memcpy(&(((struct sockaddr_in6 *)addrl->ai_addr)->sin6_addr), addr,
+           sizeof(struct in6_addr));
     if ((rc = pthread_create((pthread_t *)bptr, &g_thread_attr, connect_to_addr,
                              (void *)addrl))) {
       fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
@@ -263,6 +263,26 @@ static void *connect_to_all_linklocal6(void *p) {
   if (ifaddr6_new != ifaddr6) {
     freeifaddrs(ifaddr6);
   }
+}
+
+static void *connect_to_all_linklocal6_s(void *p) {
+  struct addrinfo *addrl = (struct addrinfo *)p;
+
+  connect_to_all_linklocal6(
+      &(((struct sockaddr_in6 *)addrl->ai_addr)->sin6_addr),
+      (((struct sockaddr_in6 *)addrl->ai_addr)->sin6_port));
+  return NULL;
+}
+
+static void *connect_to_all_linklocal6_ap(void *p) {
+  string addr = (string)g_argv[(uintptr_t)p & 0xffff];
+  string port = (string)g_argv[((uintptr_t)p >> 16) & 0xffff];
+
+  struct in6_addr caddr;
+  inet_pton(AF_INET6, addr, &(caddr));
+  uint16_t iport = htons(atoi(port));
+
+  connect_to_all_linklocal6(&caddr, iport);
   return NULL;
 }
 
@@ -270,7 +290,7 @@ static void create_thread_and_connect(pthread_t *th, uint16_t addr_idx,
                                       uint16_t port_idx) {
   void *func = connect_to_all_ghi;
   if (startswith(g_argv[addr_idx], "fe80::")) {
-    func = connect_to_all_linklocal6;
+    func = connect_to_all_linklocal6_ap;
   }
 
   uintptr_t params = (port_idx << 16) | addr_idx;
@@ -337,7 +357,6 @@ int main(int argc, string argv[]) {
       perror("join");
     }
   }
-
   // destroy threads
   unassert(!pthread_attr_destroy(&g_thread_attr));
 
