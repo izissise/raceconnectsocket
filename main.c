@@ -37,6 +37,8 @@
 
 // TODO rename functions
 // TODO cli
+// TODO veil
+// TODO retry
 
 static pthread_t g_main_thread;
 static atomic_uint g_lock = false; // global lock to have only one connected
@@ -108,18 +110,42 @@ static void create_one_thread_sock_read_write(int fd) {
   }
 }
 
+static void *timeout_after(void *p) {
+  pthread_t *th = (pthread_t *)p;
+  usleep(1000 * 2000); // TODO parameter
+  pthread_kill(*th, SIGINT);
+  return NULL;
+}
+
 static void *connect_to_addr(void *p) {
-  pthread_setname_np(pthread_self(), "connect2addr");
+  pthread_t tth = pthread_self();
+  pthread_setname_np(tth, "connect2addr");
   struct addrinfo *addr = (struct addrinfo *)p;
   int sockfd = socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
   if (sockfd < 0) {
     perror("socket");
     return NULL;
   }
-  // TODO timeout (spawn a thread that will sigalarm this thread)
+
+  int rc;
+  pthread_t timeout_th;
+  if ((rc = pthread_create(&timeout_th, &g_thread_attr, timeout_after,
+                           (void *)(&tth)))) {
+    fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
+    exit(1);
+  }
   if (connect(sockfd, addr->ai_addr, addr->ai_addrlen)) {
+    if (errno == EINTR) { // timeout
+      void *ret;
+      pthread_join(timeout_th, &ret);
+      return NULL;
+    }
     perror("connect");
     return NULL;
+  }
+  if ((rc = pthread_cancel(timeout_th))) {
+    fprintf(stderr, "pthread_cancel failed: %s\n", strerror(rc));
+    exit(1);
   }
   create_one_thread_sock_read_write(sockfd);
   // shutdown(sockfd);
@@ -131,15 +157,32 @@ static void lookup(const string name, const string port, struct addrinfo **ai) {
   int rc;
   struct addrinfo hint = {
       AI_NUMERICSERV, AF_UNSPEC, SOCK_STREAM, IPPROTO_TCP, 0, NULL, NULL, NULL};
+
+  pthread_t tth = pthread_self();
+  pthread_t timeout_th;
+  void *ret;
+  if ((rc = pthread_create(&timeout_th, &g_thread_attr, timeout_after,
+                           (void *)(&tth)))) {
+    fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
+    exit(1);
+  }
+
   switch ((rc = getaddrinfo(name, port, &hint, ai))) {
   case 0:
     break;
+  case EAI_INTR: // timeout
+    pthread_join(timeout_th, &ret);
+    return;
   case EAI_SYSTEM:
     perror("getaddrinfo");
     return;
   default:
     fprintf(stderr, "getaddrinfo failed: %d (EAI_%s)\n", rc, gai_strerror(rc));
     return;
+  }
+  if ((rc = pthread_cancel(timeout_th))) {
+    fprintf(stderr, "pthread_cancel failed: %s\n", strerror(rc));
+    exit(1);
   }
   if (!(*ai)) {
     fprintf(stderr, "%s: %s\n", name, "no results");
@@ -238,10 +281,10 @@ static void connect_to_all_linklocal6(struct in6_addr *addr, uint16_t port) {
     addrl->ai_addrlen = sizeof(struct sockaddr_in6);
     addrl->ai_addr =
         (struct sockaddr *)(bptr + sizeof(pthread_t) + sizeof(struct addrinfo));
-    ((struct sockaddr_in6 *)addrl->ai_addr)->sin6_port = port;
     memcpy(addrl->ai_addr, ifaddr6->ifa_addr, addrl->ai_addrlen);
     memcpy(&(((struct sockaddr_in6 *)addrl->ai_addr)->sin6_addr), addr,
            sizeof(struct in6_addr));
+    ((struct sockaddr_in6 *)addrl->ai_addr)->sin6_port = port;
     if ((rc = pthread_create((pthread_t *)bptr, &g_thread_attr, connect_to_addr,
                              (void *)addrl))) {
       fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
