@@ -39,6 +39,10 @@
 // TODO cli
 // TODO veil
 // TODO retry
+// TODO mac address input (oui db?)
+// TODO mDns
+// TODO add a license file
+// TODO getifaddrs6 for others oses
 
 static pthread_t g_main_thread;
 static atomic_uint g_lock = false; // global lock to have only one connected
