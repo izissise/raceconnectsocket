@@ -35,7 +35,7 @@
 #define V2I(a) (int)(uintptr_t)(a)
 #define I2V(a) (void *)(uintptr_t)(a)
 
-// TODO rename functions
+// TODO better functions names
 // TODO cli
 // TODO veil
 // TODO retry
@@ -43,6 +43,8 @@
 // TODO mDns
 // TODO add a license file
 // TODO getifaddrs6 for others oses
+// TODO change binary name in htop (it is ape rn)
+// TODO timeout with man pthread_cancel
 
 static pthread_t g_main_thread;
 static atomic_uint g_lock = false; // global lock to have only one connected
@@ -142,16 +144,20 @@ static void *connect_to_addr(void *p) {
     if (errno == EINTR) { // timeout
       void *ret;
       pthread_join(timeout_th, &ret);
-      return NULL;
+    } else {
+      // perror("connect");
+      if ((rc = pthread_cancel(timeout_th))) {
+        fprintf(stderr, "pthread_cancel failed: %s\n", strerror(rc));
+        exit(1);
+      }
     }
-    perror("connect");
-    return NULL;
+  } else { // connect success
+    if ((rc = pthread_cancel(timeout_th))) {
+      fprintf(stderr, "pthread_cancel failed: %s\n", strerror(rc));
+      exit(1);
+    }
+    create_one_thread_sock_read_write(sockfd);
   }
-  if ((rc = pthread_cancel(timeout_th))) {
-    fprintf(stderr, "pthread_cancel failed: %s\n", strerror(rc));
-    exit(1);
-  }
-  create_one_thread_sock_read_write(sockfd);
   // shutdown(sockfd);
   close(sockfd);
   return NULL;
@@ -162,35 +168,36 @@ static void lookup(const string name, const string port, struct addrinfo **ai) {
   struct addrinfo hint = {
       AI_NUMERICSERV, AF_UNSPEC, SOCK_STREAM, IPPROTO_TCP, 0, NULL, NULL, NULL};
 
-  pthread_t tth = pthread_self();
-  pthread_t timeout_th;
-  void *ret;
-  if ((rc = pthread_create(&timeout_th, &g_thread_attr, timeout_after,
-                           (void *)(&tth)))) {
-    fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
-    exit(1);
-  }
+  // pthread_t tth = pthread_self();
+  // pthread_t timeout_th;
+  // void *ret;
+  // if ((rc = pthread_create(&timeout_th, &g_thread_attr, timeout_after,
+  //                          (void *)(&tth)))) {
+  //   fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
+  //   exit(1);
+  // }
 
   switch ((rc = getaddrinfo(name, port, &hint, ai))) {
   case 0:
+    if (!(*ai)) {
+      fprintf(stderr, "%s: %s\n", name, "empty set");
+    }
     break;
   case EAI_INTR: // timeout
-    pthread_join(timeout_th, &ret);
+    // pthread_join(timeout_th, &ret);
     return;
   case EAI_SYSTEM:
     perror("getaddrinfo");
-    return;
+    break;
   default:
-    fprintf(stderr, "getaddrinfo failed: %d (EAI_%s)\n", rc, gai_strerror(rc));
-    return;
+    // fprintf(stderr, "getaddrinfo failed: %d (EAI_%s)\n", rc,
+    // gai_strerror(rc));
+    break;
   }
-  if ((rc = pthread_cancel(timeout_th))) {
-    fprintf(stderr, "pthread_cancel failed: %s\n", strerror(rc));
-    exit(1);
-  }
-  if (!(*ai)) {
-    fprintf(stderr, "%s: %s\n", name, "no results");
-  }
+  // if ((rc = pthread_cancel(timeout_th))) {
+  //   fprintf(stderr, "pthread_cancel failed: %s\n", strerror(rc));
+  //   exit(1);
+  // }
 }
 
 static void *connect_to_all_linklocal6_s(void *p);
