@@ -44,15 +44,14 @@
 // TODO add a license file
 // TODO getifaddrs6 for others oses
 // TODO change binary name in htop (it is ape rn)
-// TODO timeout with man pthread_cancel
 
 static pthread_t g_main_thread;
-static atomic_uint g_lock = false; // global lock to have only one connected
+static atomic_bool g_lock = false; // global lock to have only one connected
 static atomic_uintptr_t g_ifaddr6 =
     (uintptr_t)NULL; // global pointer for ifaces
 static pthread_attr_t g_thread_attr;
 static string *g_argv = NULL; // global arg ptr
-static atomic_uint g_conn_closed = false;
+static atomic_bool g_conn_closed = false;
 
 struct fdt_info {
   int fd_in;
@@ -78,7 +77,9 @@ static void *fd_transfer(void *param) {
       }
     }
     if ((n <= 0 || nw < 0) && errno != EAGAIN) {
-      atomic_exchange_explicit(&g_conn_closed, true, memory_order_acquire);
+      let _ =
+          atomic_exchange_explicit(&g_conn_closed, true, memory_order_acquire);
+      _ = _;
       break;
     }
   }
@@ -116,11 +117,47 @@ static void create_one_thread_sock_read_write(int fd) {
   }
 }
 
-static void *timeout_after(void *p) {
-  pthread_t *th = (pthread_t *)p;
-  usleep(1000 * 2000); // TODO parameter
-  pthread_kill(*th, SIGINT);
+static void *timeout_func(void *p) {
+  void **params = (void **)p;
+
+  pthread_t th = *((pthread_t *)params[0]);
+  uint microsecond = atomic_exchange_explicit((atomic_uint *)params[1], 0,
+                                              memory_order_acquire);
+  pthread_setname_np(pthread_self(), "timeoutfunc");
+  usleep(microsecond);
+  // pthread_kill(th, SIGINT); // get out of syscalls
+  pthread_cancel(th); // cancel thread
   return NULL;
+}
+
+static pthread_t timeout_set(uint microsecond) {
+  int rc;
+  pthread_t th, sth;
+  atomic_uint microsecond_atom = microsecond;
+  void *params[2];
+
+  sth = pthread_self();
+  params[0] = &sth;
+  params[1] = (void *)&microsecond_atom;
+  if ((rc = pthread_create(&th, &g_thread_attr, timeout_func,
+                           (void *)(params)))) {
+    fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
+    exit(1);
+  }
+  // wait till thread as copied params
+  while (atomic_load(&microsecond_atom)) {
+    usleep(10);
+  }
+  pthread_detach(th); // no need to join the timeout thread
+  return th;
+}
+
+static void timeout_cancel(pthread_t timeout_th) {
+  int rc;
+  if ((rc = pthread_cancel(timeout_th))) {
+    fprintf(stderr, "pthread_cancel failed: %s\n", strerror(rc));
+    exit(1);
+  }
 }
 
 static void *connect_to_addr(void *p) {
@@ -132,34 +169,21 @@ static void *connect_to_addr(void *p) {
     perror("socket");
     return NULL;
   }
-
-  int rc;
-  pthread_t timeout_th;
-  if ((rc = pthread_create(&timeout_th, &g_thread_attr, timeout_after,
-                           (void *)(&tth)))) {
-    fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
-    exit(1);
-  }
+  // pthread_cleanup_push(&shutdown, sockfd); // defer
+  pthread_cleanup_push((void (*)(void *))(uintptr_t)(&close),
+                       (void *)(uintptr_t)(sockfd)); // defer
+  pthread_t timeout_th = timeout_set(1000 * 2000);
   if (connect(sockfd, addr->ai_addr, addr->ai_addrlen)) {
-    if (errno == EINTR) { // timeout
-      void *ret;
-      pthread_join(timeout_th, &ret);
-    } else {
-      // perror("connect");
-      if ((rc = pthread_cancel(timeout_th))) {
-        fprintf(stderr, "pthread_cancel failed: %s\n", strerror(rc));
-        exit(1);
-      }
-    }
-  } else { // connect success
-    if ((rc = pthread_cancel(timeout_th))) {
-      fprintf(stderr, "pthread_cancel failed: %s\n", strerror(rc));
-      exit(1);
-    }
-    create_one_thread_sock_read_write(sockfd);
+    // connect error
+    timeout_cancel(timeout_th);
+    pthread_exit(NULL); // call deferred handlers
+    return NULL;
   }
-  // shutdown(sockfd);
-  close(sockfd);
+  // connect success
+  timeout_cancel(timeout_th);
+  create_one_thread_sock_read_write(sockfd);
+  pthread_cleanup_pop(1);
+  pthread_exit(NULL); // call deferred handlers
   return NULL;
 }
 
@@ -168,24 +192,15 @@ static void lookup(const string name, const string port, struct addrinfo **ai) {
   struct addrinfo hint = {
       AI_NUMERICSERV, AF_UNSPEC, SOCK_STREAM, IPPROTO_TCP, 0, NULL, NULL, NULL};
 
-  // pthread_t tth = pthread_self();
-  // pthread_t timeout_th;
-  // void *ret;
-  // if ((rc = pthread_create(&timeout_th, &g_thread_attr, timeout_after,
-  //                          (void *)(&tth)))) {
-  //   fprintf(stderr, "pthread_create failed: %s\n", strerror(rc));
-  //   exit(1);
-  // }
-
+  pthread_t timeout_th = timeout_set(1000 * 2000);
   switch ((rc = getaddrinfo(name, port, &hint, ai))) {
   case 0:
     if (!(*ai)) {
       fprintf(stderr, "%s: %s\n", name, "empty set");
     }
+    timeout_cancel(timeout_th);
+    return; // success
     break;
-  case EAI_INTR: // timeout
-    // pthread_join(timeout_th, &ret);
-    return;
   case EAI_SYSTEM:
     perror("getaddrinfo");
     break;
@@ -194,10 +209,9 @@ static void lookup(const string name, const string port, struct addrinfo **ai) {
     // gai_strerror(rc));
     break;
   }
-  // if ((rc = pthread_cancel(timeout_th))) {
-  //   fprintf(stderr, "pthread_cancel failed: %s\n", strerror(rc));
-  //   exit(1);
-  // }
+  // error
+  timeout_cancel(timeout_th);
+  pthread_exit(NULL); // call deferred handlers
 }
 
 static void *connect_to_all_linklocal6_s(void *p);
@@ -360,7 +374,7 @@ static void sig_handler(int signo) {
   if (pthread_equal(pthread_self(), g_main_thread)) {
     _exit(128 + signo); // Exit with standard signal exit code
   }
-  // else: no-op to just interrupt blocking calls like read()
+  // else: no-op, just interrupt blocking calls like read()
 }
 
 int main(int argc, string argv[]) {
