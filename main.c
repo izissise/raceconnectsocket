@@ -39,11 +39,8 @@
 // TODO cli
 // TODO veil
 // TODO retry
-// TODO mac address input (oui db?)
 // TODO mDns
 // TODO add a license file
-// TODO getifaddrs6 for others oses
-// TODO change binary name in htop (it is ape rn)
 
 static pthread_t g_main_thread;
 static atomic_bool g_lock = false; // global lock to have only one connected
@@ -354,11 +351,46 @@ static void *connect_to_all_linklocal6_ap(void *p) {
   return NULL;
 }
 
+static void *connect_to_all_mac_addr(void *p) {
+  string mac = (string)g_argv[(uintptr_t)p & 0xffff];
+  string port = (string)g_argv[((uintptr_t)p >> 16) & 0xffff];
+  uint16_t iport = htons(atoi(port));
+
+  char *ul_flip = "23016745AB89EFCD";
+  int bflip_idx = (mac[1] >= '0' && mac[1] <= '9') ? mac[1] - '0'
+                                                   : (mac[1] & 0xDF) - 'A' + 10;
+  if (bflip_idx >= 16)
+    return NULL; // invalid mac
+  char addr[] = {'F',     'E',     '8',     '0',
+                 ':',     ':',     mac[0],  ul_flip[bflip_idx],
+                 mac[3],  mac[4],  ':',     mac[6],
+                 mac[7],  'F',     'F',     ':',
+                 'F',     'E',     mac[9],  mac[10],
+                 ':',     mac[12], mac[13], mac[15],
+                 mac[16], '\0'};
+
+  struct in6_addr caddr;
+  inet_pton(AF_INET6, addr, &(caddr));
+  connect_to_all_linklocal6(&caddr, iport);
+
+  addr[7] = mac[1]; // try without the flip
+  inet_pton(AF_INET6, addr, &(caddr));
+  connect_to_all_linklocal6(&caddr, iport);
+  return NULL;
+}
+
 static void create_thread_and_connect(pthread_t *th, uint16_t addr_idx,
                                       uint16_t port_idx) {
+  string s = g_argv[addr_idx];
   void *func = connect_to_all_ghi;
-  if (startswith(g_argv[addr_idx], "fe80::")) {
+  if (startswith(s, "fe80:")) {
     func = connect_to_all_linklocal6_ap;
+  } else if (((strlen(s) == 17) &&
+              ((s[2] == '-' && s[5] == '-' && s[8] == '-' && s[11] == '-' &&
+                s[14] == '-') ||
+               (s[2] == ':' && s[5] == ':' && s[8] == ':' && s[11] == ':' &&
+                s[14] == ':')))) {
+    func = connect_to_all_mac_addr;
   }
 
   uintptr_t params = (port_idx << 16) | addr_idx;
