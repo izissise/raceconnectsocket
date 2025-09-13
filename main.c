@@ -238,7 +238,7 @@ static void *connect_to_all_ghi(void *p) {
       th = alloca(sizeof(pthread_t));
     }
     func = connect_to_addr;
-    if (IN6_IS_ADDR_LINKLOCAL(addrl->ai_addr)) {
+    if (addrl->ai_family == AF_INET6 && IN6_IS_ADDR_LINKLOCAL(addrl->ai_addr)) {
       func = connect_to_all_linklocal6_s;
     }
     if ((rc = pthread_create(th, &g_thread_attr, func, (void *)addrl))) {

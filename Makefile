@@ -40,7 +40,8 @@ cosmocc/bin/make:
 		&& mkdir -p cosmocc \
 		&& curl -sSfL "https://github.com/jart/cosmopolitan/releases/download/$(COSMO_VERSION)/cosmocc-$(COSMO_VERSION).zip" -o cosmocc/cosmocc.zip \
 		&& unzip cosmocc/cosmocc.zip -d cosmocc \
-		&& rm cosmocc/cosmocc.zip
+		&& rm cosmocc/cosmocc.zip \
+		&& printf '%s\n' 'Signature: 8a477f597d28d172789f06886806bc55' > cosmocc/CACHEDIR.TAG
 
 download-cosmocc: cosmocc/bin/make ## Download cosmopolitan libc
 
